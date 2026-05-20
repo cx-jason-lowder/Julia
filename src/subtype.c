@@ -254,7 +254,7 @@ static jl_value_t *pick_union_element(jl_value_t *u JL_PROPAGATES_ROOT, jl_stenv
         }                                                           \
     } while (0);
 
-static int current_env_length(jl_stenv_t *e)
+static int current_env_length(jl_stenv_t *e) JL_NOTSAFEPOINT
 {
     jl_varbinding_t *v = e->vars;
     int len = 0;
@@ -3040,6 +3040,369 @@ static int check_unsat_bound(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_NOTS
 
 static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_value_t *ylb, jl_value_t *yub, jl_stenv_t *e, int flip);
 
+static jl_value_t *resolve_env_ub(jl_value_t *ub, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    int limit = current_env_length(e) + 1;
+    while (jl_is_typevar(ub) && limit-- > 0) {
+        jl_varbinding_t *vbu = lookup(e, (jl_tvar_t*)ub);
+        if (vbu == NULL || vbu->ub == ub)
+            break;
+        ub = vbu->ub;
+    }
+    return ub;
+}
+
+static void substitute_var_in_env(jl_stenv_t *e, jl_tvar_t *old, jl_value_t *newv)
+{
+    jl_value_t *oldv = (jl_value_t*)old, *newv_root = newv;
+    jl_value_t *lb = NULL, *ub = NULL;
+    JL_GC_PUSH4(&oldv, &newv_root, &lb, &ub);
+    for (jl_varbinding_t *btemp = e->vars; btemp != NULL; btemp = btemp->prev) {
+        lb = btemp->lb;
+        ub = btemp->ub;
+        if (jl_has_typevar(lb, (jl_tvar_t*)oldv)) {
+            lb = jl_substitute_var(lb, (jl_tvar_t*)oldv, newv_root);
+            btemp->lb = lb;
+        }
+        if (jl_has_typevar(ub, (jl_tvar_t*)oldv)) {
+            ub = jl_substitute_var(ub, (jl_tvar_t*)oldv, newv_root);
+            btemp->ub = ub;
+        }
+        if (btemp->innervars != NULL) {
+            for (size_t i = 0; i < jl_array_nrows(btemp->innervars); i++) {
+                jl_tvar_t *ivar = (jl_tvar_t*)jl_array_ptr_ref(btemp->innervars, i);
+                lb = ivar->lb;
+                ub = ivar->ub;
+                if (jl_has_typevar(lb, (jl_tvar_t*)oldv)) {
+                    lb = jl_substitute_var(lb, (jl_tvar_t*)oldv, newv_root);
+                    ivar->lb = lb;
+                }
+                if (jl_has_typevar(ub, (jl_tvar_t*)oldv)) {
+                    ub = jl_substitute_var(ub, (jl_tvar_t*)oldv, newv_root);
+                    ivar->ub = ub;
+                }
+            }
+        }
+    }
+    JL_GC_POP();
+}
+
+static int collect_diagonal_witnesses(jl_value_t *v, jl_value_t **witnesses, size_t *nwitnesses, size_t maxwitnesses) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(v)) {
+        return collect_diagonal_witnesses(((jl_uniontype_t*)v)->a, witnesses, nwitnesses, maxwitnesses) &&
+               collect_diagonal_witnesses(((jl_uniontype_t*)v)->b, witnesses, nwitnesses, maxwitnesses);
+    }
+    if (*nwitnesses >= maxwitnesses)
+        return 0;
+    witnesses[(*nwitnesses)++] = v;
+    return 1;
+}
+
+static jl_value_t *diagonal_bound_meet(jl_value_t *a, jl_value_t *b)
+{
+    if (a == (jl_value_t*)jl_any_type || obviously_egal(a, b))
+        return b;
+    if (b == (jl_value_t*)jl_any_type)
+        return a;
+    return simple_meet(a, b, 1);
+}
+
+static jl_value_t *diagonal_witness_meet(jl_value_t *a, jl_value_t *b, jl_stenv_t *e)
+{
+    if (a == b || obviously_egal(a, b))
+        return a;
+    if (jl_is_typevar(a) && jl_is_typevar(b)) {
+        jl_value_t *aub = NULL, *bub = NULL, *ub = NULL;
+        JL_GC_PUSH3(&aub, &bub, &ub);
+        aub = resolve_env_ub(((jl_tvar_t*)a)->ub, e);
+        bub = resolve_env_ub(((jl_tvar_t*)b)->ub, e);
+        ub = diagonal_bound_meet(aub, bub);
+        if (ub != jl_bottom_type && ub != ((jl_tvar_t*)a)->ub && !jl_has_free_typevars(ub))
+            ((jl_tvar_t*)a)->ub = ub;
+        JL_GC_POP();
+        return ub == jl_bottom_type ? jl_bottom_type : a;
+    }
+    if (jl_is_typevar(a)) {
+        jl_value_t *ub = NULL, *ret = NULL;
+        JL_GC_PUSH2(&ub, &ret);
+        ub = resolve_env_ub(((jl_tvar_t*)a)->ub, e);
+        ret = (ub == (jl_value_t*)a || ub == (jl_value_t*)jl_any_type) ? b :
+            diagonal_witness_meet(ub, b, e);
+        JL_GC_POP();
+        return ret;
+    }
+    if (jl_is_typevar(b)) {
+        jl_value_t *ub = NULL, *ret = NULL;
+        JL_GC_PUSH2(&ub, &ret);
+        ub = resolve_env_ub(((jl_tvar_t*)b)->ub, e);
+        ret = (ub == (jl_value_t*)b || ub == (jl_value_t*)jl_any_type) ? a :
+            diagonal_witness_meet(a, ub, e);
+        JL_GC_POP();
+        return ret;
+    }
+    if (jl_is_datatype(a) && jl_is_datatype(b) &&
+        ((jl_datatype_t*)a)->name == ((jl_datatype_t*)b)->name &&
+        jl_is_tuple_type(a) && jl_nparams(a) == jl_nparams(b)) {
+        size_t np = jl_nparams(a);
+        jl_value_t **newparams;
+        JL_GC_PUSHARGS(newparams, np);
+        int changed = 0;
+        for (size_t i = 0; i < np; i++) {
+            jl_value_t *ai = jl_tparam(a, i);
+            jl_value_t *bi = jl_tparam(b, i);
+            if (jl_is_vararg(ai) || jl_is_vararg(bi)) {
+                newparams[i] = obviously_egal(ai, bi) ? ai : jl_bottom_type;
+            }
+            else {
+                newparams[i] = diagonal_witness_meet(ai, bi, e);
+            }
+            if (newparams[i] == jl_bottom_type) {
+                JL_GC_POP();
+                return jl_bottom_type;
+            }
+            changed |= newparams[i] != ai;
+        }
+        if (!changed) {
+            JL_GC_POP();
+            return a;
+        }
+        jl_value_t *new_t = a;
+        JL_TRY {
+            new_t = jl_apply_tuple_type_v(newparams, np);
+        }
+        JL_CATCH {
+            new_t = jl_bottom_type;
+        }
+        JL_GC_POP();
+        return new_t;
+    }
+    return diagonal_bound_meet(a, b);
+}
+
+static jl_value_t *diagonal_witness_bound_meet(jl_value_t *witness, jl_value_t *bound, jl_stenv_t *e)
+{
+    // A declared upper bound constrains a single diagonal witness, but should
+    // not replace a typevar witness with an abstract bound such as Any.
+    jl_value_t *ub = NULL, *meet = NULL, *ret = witness;
+    JL_GC_PUSH4(&witness, &bound, &ub, &meet);
+    if (bound == (jl_value_t*)jl_any_type || obviously_egal(witness, bound)) {
+        ret = witness;
+    }
+    else if (jl_is_typevar(witness)) {
+        ub = resolve_env_ub(((jl_tvar_t*)witness)->ub, e);
+        meet = diagonal_bound_meet(ub, bound);
+        if (meet != jl_bottom_type && meet != ub && !jl_has_free_typevars(meet))
+            ((jl_tvar_t*)witness)->ub = meet;
+        ret = meet == jl_bottom_type ? jl_bottom_type : witness;
+    }
+    else {
+        ret = diagonal_witness_meet(witness, bound, e);
+    }
+    JL_GC_POP();
+    return ret;
+}
+
+static jl_value_t *diagonal_leaf_witness(jl_value_t *v, jl_stenv_t *e)
+{
+    if (jl_is_typevar(v)) {
+        jl_value_t *ub = resolve_env_ub(((jl_tvar_t*)v)->ub, e);
+        return is_leaf_bound(ub) ? ub : v;
+    }
+    if (jl_is_datatype(v) && jl_has_free_typevars(v) && jl_is_tuple_type(v)) {
+        size_t np = jl_nparams(v);
+        jl_value_t **newparams;
+        JL_GC_PUSHARGS(newparams, np);
+        int changed = 0;
+        for (size_t i = 0; i < np; i++) {
+            jl_value_t *pi = jl_tparam(v, i);
+            if (jl_is_vararg(pi)) {
+                newparams[i] = pi;
+            }
+            else {
+                newparams[i] = diagonal_leaf_witness(pi, e);
+                changed |= newparams[i] != pi;
+            }
+        }
+        if (!changed) {
+            JL_GC_POP();
+            return v;
+        }
+        jl_value_t *new_t = v;
+        JL_TRY {
+            new_t = jl_apply_tuple_type_v(newparams, np);
+        }
+        JL_CATCH {
+            new_t = v;
+        }
+        JL_GC_POP();
+        return new_t;
+    }
+    return v;
+}
+
+static void substitute_diagonal_witness(jl_value_t **res, jl_value_t **lb, jl_value_t **ub,
+                                        jl_value_t *oldv, jl_value_t *newv, jl_stenv_t *e)
+{
+    if (oldv == newv || !jl_is_typevar(oldv) || jl_has_typevar(newv, (jl_tvar_t*)oldv))
+        return;
+    jl_tvar_t *oldtv = (jl_tvar_t*)oldv;
+    if (jl_has_typevar(*res, oldtv))
+        *res = jl_substitute_var(*res, oldtv, newv);
+    if (jl_has_typevar(*lb, oldtv))
+        *lb = jl_substitute_var(*lb, oldtv, newv);
+    if (jl_has_typevar(*ub, oldtv))
+        *ub = jl_substitute_var(*ub, oldtv, newv);
+    substitute_var_in_env(e, oldtv, newv);
+    oldtv->lb = newv;
+    oldtv->ub = newv;
+}
+
+static void unify_diagonal_witness(jl_value_t **res, jl_value_t **lb, jl_value_t **ub,
+                                   jl_value_t *witness, jl_value_t *common, jl_stenv_t *e)
+{
+    if (witness == common || obviously_egal(witness, common))
+        return;
+    if (jl_is_typevar(witness)) {
+        substitute_diagonal_witness(res, lb, ub, witness, common, e);
+        return;
+    }
+    if (jl_is_typevar(common)) {
+        substitute_diagonal_witness(res, lb, ub, common, witness, e);
+        return;
+    }
+    if (jl_is_datatype(witness) && jl_is_datatype(common) &&
+        ((jl_datatype_t*)witness)->name == ((jl_datatype_t*)common)->name &&
+        jl_is_tuple_type(witness) && jl_nparams(witness) == jl_nparams(common)) {
+        size_t np = jl_nparams(witness);
+        for (size_t i = 0; i < np; i++) {
+            jl_value_t *wi = jl_tparam(witness, i);
+            jl_value_t *ci = jl_tparam(common, i);
+            if (!jl_is_vararg(wi) && !jl_is_vararg(ci))
+                unify_diagonal_witness(res, lb, ub, wi, ci, e);
+        }
+    }
+}
+
+// Implement covariant intersection of an in-env typevar `b` with value `a`, given
+// a precomputed upper bound `ub` (the meet of `b.ub` and `a` / `a.ub`).
+// We construct a fresh innervar `N` with `N.ub = ub`, push it onto the outer
+// varbinding's innervar list (so it survives until that UnionAll is popped),
+// and union `N` into `b.lb` (and into `a.lb` if `a` is also an in-env typevar).
+// The result is `N`, which will substitute for `b` at the call site while
+// preserving the typevar identities so the diagonal rule can fire later.
+// TODO: track a diagonal flag on `N` so the diagonal rule can later force
+// equality between innervars that occur together in some `vb->lb`.
+// Recursively rewrite covariant positions in `a` that are in-env typevars,
+// replacing each typevar `T` with a fresh innervar `Z` (Z.ub = T's resolved
+// ub). Each `Z` is pushed onto the outer-of-(bb, T's binding)'s innervar list
+// and `T.lb` is unioned with `Z`; we also record a covariant occurrence on T
+// so its diagonal counter increments. Returns the rewritten type, or `a`
+// unchanged if no rewrite happens.
+static jl_value_t *structural_innervars(jl_value_t *a, jl_varbinding_t *bb, jl_stenv_t *e, jl_param_pos_t param)
+{
+    if (jl_is_typevar(a) && param == PARAM_COVARIANT) {
+        jl_varbinding_t *aa = lookup(e, (jl_tvar_t*)a);
+        if (aa == NULL || aa == bb) return a;
+        jl_varbinding_t *outer_vb = bb;
+        jl_varbinding_t *t = e->vars;
+        while (t != NULL) {
+            if (t == bb) { outer_vb = aa; break; }
+            if (t == aa) { outer_vb = bb; break; }
+            t = t->prev;
+        }
+        jl_value_t *ntv_ub = NULL, *ntv = NULL, *new_lb = NULL;
+        JL_GC_PUSH3(&ntv_ub, &ntv, &new_lb);
+        ntv_ub = resolve_env_ub(aa->ub, e);
+        ntv = (jl_value_t*)jl_new_typevar(((jl_tvar_t*)a)->name, jl_bottom_type, ntv_ub);
+        if (outer_vb->innervars == NULL)
+            outer_vb->innervars = jl_alloc_array_1d(jl_array_any_type, 0);
+        jl_array_ptr_1d_push(outer_vb->innervars, ntv);
+        new_lb = simple_join(aa->lb, ntv);
+        set_bound(&aa->lb, new_lb, (jl_tvar_t*)a, e);
+        record_var_occurrence(aa, e, PARAM_COVARIANT);
+        JL_GC_POP();
+        return ntv;
+    }
+    if (jl_is_datatype(a) && jl_has_free_typevars(a) && jl_is_tuple_type(a)) {
+        size_t np = jl_nparams(a);
+        if (np == 0) return a;
+        jl_value_t **newparams;
+        JL_GC_PUSHARGS(newparams, np);
+        int changed = 0;
+        for (size_t i = 0; i < np; i++) {
+            jl_value_t *pi = jl_tparam(a, i);
+            if (jl_is_vararg(pi)) {
+                newparams[i] = pi;
+            }
+            else {
+                newparams[i] = structural_innervars(pi, bb, e, PARAM_COVARIANT);
+                if (newparams[i] != pi) changed = 1;
+            }
+        }
+        if (!changed) {
+            JL_GC_POP();
+            return a;
+        }
+        jl_value_t *new_t = a;
+        JL_TRY {
+            new_t = jl_apply_tuple_type_v(newparams, np);
+        }
+        JL_CATCH {
+            new_t = a;
+        }
+        JL_GC_POP();
+        return new_t;
+    }
+    return a;
+}
+
+static jl_value_t *intersect_covariant_var(jl_tvar_t *b, jl_varbinding_t *bb, jl_value_t *a, jl_value_t *ub, jl_stenv_t *e)
+{
+    assert(bb != NULL);
+    assert(ub != jl_bottom_type);
+    jl_varbinding_t *outer_vb = bb;
+    jl_varbinding_t *aa = NULL;
+    if (jl_is_typevar(a)) {
+        aa = lookup(e, (jl_tvar_t*)a);
+        if (aa) {
+            // Walk env from inner (top of list) outward; the first one we hit is INNER.
+            // Store the innervar with the OUTER var so it survives until that var is popped.
+            jl_varbinding_t *t = e->vars;
+            while (t != NULL) {
+                if (t == bb) { outer_vb = aa; break; }
+                if (t == aa) { outer_vb = bb; break; }
+                t = t->prev;
+            }
+        }
+    }
+    // Resolve the new innervar's ub to a non-typevar form when possible: if `a`
+    // is an in-env typevar, use its current effective `ub` (recursively). This
+    // avoids creating a circular constraint chain `b.lb = M, M.ub = a, a.lb = M`
+    // which would trip `reachable_var`'s short-circuit in subsequent calls,
+    // returning wider results than warranted.
+    jl_value_t *ntv_ub = NULL, *ntv = NULL, *new_lb = NULL;
+    JL_GC_PUSH3(&ntv_ub, &ntv, &new_lb);
+    ntv_ub = resolve_env_ub(ub, e);
+    ntv = (jl_value_t*)jl_new_typevar(b->name, jl_bottom_type, ntv_ub);
+    if (outer_vb->innervars == NULL)
+        outer_vb->innervars = jl_alloc_array_1d(jl_array_any_type, 0);
+    jl_array_ptr_1d_push(outer_vb->innervars, ntv);
+    new_lb = simple_join(bb->lb, ntv);
+    set_bound(&bb->lb, new_lb, b, e);
+    // Also narrow bb->ub to record the constraint for subsequent intersections.
+    // Without this, future intersections on `b` would see `bb->ub` as its
+    // initial wide value and could miss conflicts (e.g. when a subsequent
+    // covariant intersection demands a leaf type that is disjoint from `ub`).
+    set_bound(&bb->ub, ntv_ub, b, e);
+    if (aa) {
+        new_lb = simple_join(aa->lb, ntv);
+        set_bound(&aa->lb, new_lb, (jl_tvar_t*)a, e);
+    }
+    JL_GC_POP();
+    return ntv;
+}
+
 static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int8_t R, jl_param_pos_t param)
 {
     jl_varbinding_t *bb = lookup(e, b);
@@ -3100,7 +3463,8 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         JL_GC_POP();
         return ub;
     }
-    jl_value_t *ub = R ? intersect_aside(a, bb->ub, e, bb->depth0) : intersect_aside(bb->ub, a, e, bb->depth0);
+    jl_value_t *bbub = (param == PARAM_COVARIANT && !jl_is_typevar(a)) ? resolve_env_ub(bb->ub, e) : bb->ub;
+    jl_value_t *ub = R ? intersect_aside(a, bbub, e, bb->depth0) : intersect_aside(bbub, a, e, bb->depth0);
     if (ub == jl_bottom_type)
         return jl_bottom_type;
     if (e->triangular && param == PARAM_COVARIANT) {
@@ -3111,6 +3475,38 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
     }
     if (bb->constraintkind == 1) {
         if (!jl_is_type_type(ub) && !jl_is_uniontype(ub) && !jl_is_unionall(ub)) {
+            // For typevar∩typevar covariant, prefer the innervar approach so
+            // diagonal narrowing can be deferred until the enclosing UnionAll
+            // is popped (see `intersect_covariant_var`). For non-typevar `a`,
+            // the existing narrowing of `bb->ub` is both adequate and tighter.
+            if (param == PARAM_COVARIANT && bb->concrete) {
+                if (jl_is_typevar(a) && lookup(e, (jl_tvar_t*)a) != NULL) {
+                    JL_GC_PUSH1(&ub);
+                    (void)intersect_covariant_var(b, bb, a, ub, e);
+                    JL_GC_POP();
+                    return (jl_value_t*)b;
+                }
+            }
+            // For typevar∩structural-with-free-tvars in covariant position,
+            // descend through the structural form and replace each free
+            // in-env typevar with a fresh innervar (Tuple{T3} => Tuple{Z}).
+            // This preserves the typevar identity link via the innervar so
+            // later diagonal narrowing can fire correctly.
+            if (param == PARAM_COVARIANT && jl_is_tuple_type(ub) && jl_has_free_typevars(ub)) {
+                jl_value_t *rewritten = NULL, *new_lb = NULL;
+                JL_GC_PUSH3(&ub, &rewritten, &new_lb);
+                rewritten = structural_innervars(ub, bb, e, PARAM_COVARIANT);
+                if (rewritten != ub) {
+                    if (bb->concrete) {
+                        new_lb = simple_join(bb->lb, rewritten);
+                        set_bound(&bb->lb, new_lb, b, e);
+                    }
+                    set_bound(&bb->ub, ub, b, e);
+                    JL_GC_POP();
+                    return (jl_value_t*)b;
+                }
+                JL_GC_POP();
+            }
             // this branch is a fast path if there are no `Type`s and not needed for correctness
             set_bound(&bb->ub, ub, b, e);
             return (jl_value_t*)b;
@@ -3445,11 +3841,13 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                     *btemp->ub = iub;
             }
             else if (iub == (jl_value_t*)vb->var) {
-                // TODO: this loses some constraints, such as in this test, where we replace T4<:S3 (e.g. T4==S3 since T4 only appears covariantly once) with T4<:Any
-                // a = Tuple{Float64,T3,T4} where T4 where T3
-                // b = Tuple{S2,Tuple{S3},S3} where S2 where S3
-                // Tuple{Float64, T3, T4} where {S3, T3<:Tuple{S3}, T4<:S3}
-                *btemp->ub = vb->ub;
+                if (btemp->root->var == ivar && btemp->root->occurs_cov == 1 && !btemp->root->occurs_inv &&
+                    *btemp->lb == (jl_value_t*)ivar->lb) {
+                    ilb = iub;
+                    *btemp->lb = iub;
+                    innerflag |= 1;
+                }
+                innerflag |= 2;
             }
             else {
                 innerflag |= 2;
@@ -3676,6 +4074,38 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
     //  ( Tuple{Int, Int}    <: Tuple{T, T} where T) but
     // !( Tuple{Int, String} <: Tuple{T, T} where T)
     // Then check concreteness by checking that the lower bound is not an abstract type.
+    if (res != jl_bottom_type && vb->concrete && !vb->intvalued && vb->lb != jl_bottom_type &&
+        (jl_is_type(vb->lb) || jl_is_typevar(vb->lb))) {
+        // Covariant intersections record one witness expression per occurrence
+        // in vb->lb. Diagonal equality applies to those expressions themselves,
+        // not just to the bare innervars that may appear inside them.
+        size_t nwitnesses = 0;
+        jl_value_t **witnesses;
+        JL_GC_PUSHARGS(witnesses, 16);
+        if (collect_diagonal_witnesses(vb->lb, witnesses, &nwitnesses, 16) && nwitnesses > 0) {
+            jl_value_t *common = witnesses[0];
+            JL_GC_PUSH2(&res, &common);
+            for (size_t i = 1; i < nwitnesses && common != jl_bottom_type; i++)
+                common = diagonal_witness_meet(common, witnesses[i], e);
+            if (common != jl_bottom_type && nwitnesses == 1 && vb->ub != jl_bottom_type &&
+                (jl_is_type(vb->ub) || jl_is_typevar(vb->ub)))
+                common = diagonal_witness_bound_meet(common, resolve_env_ub(vb->ub, e), e);
+            if (common == jl_bottom_type) {
+                res = jl_bottom_type;
+            }
+            else {
+                common = diagonal_leaf_witness(common, e);
+                for (size_t i = 0; i < nwitnesses; i++)
+                    unify_diagonal_witness(&res, &vb->lb, &vb->ub, witnesses[i], common, e);
+                if (jl_has_typevar(res, vb->var))
+                    res = jl_substitute_var(res, vb->var, common);
+                vb->lb = common;
+                vb->ub = common;
+            }
+            JL_GC_POP();
+        }
+        JL_GC_POP();
+    }
     if (res != jl_bottom_type && vb->concrete) {
         if (jl_is_typevar(vb->lb)) {
         }
