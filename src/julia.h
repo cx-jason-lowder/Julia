@@ -469,10 +469,20 @@ typedef struct _jl_opaque_closure_t {
 //   time_infer_total, time_infer_self
 
 // flags bits for CodeInstance
-#define JL_CI_FLAGS_SPECPTR_SPECIALIZED      0b0001
-#define JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR   0b0010
-#define JL_CI_FLAGS_FROM_IMAGE               0b0100
-#define JL_CI_FLAGS_NATIVE_CACHE_VALID       0b1000
+#define JL_CI_FLAGS_SPECPTR_SPECIALIZED      0b00000001
+#define JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR   0b00000010
+#define JL_CI_FLAGS_FROM_IMAGE               0b00000100
+#define JL_CI_FLAGS_NATIVE_CACHE_VALID       0b00001000
+// Tier-state bits for tiered compilation. Each bit is set independently via
+// `jl_atomic_fetch_or_relaxed` so the protocol composes cleanly with the
+// existing OR-style mutations of other `flags` bits (e.g. NATIVE_CACHE_VALID).
+// Transition: 0 (BASELINE) -> PROMOTING (one-shot CAS via fetch_or) ->
+// PROMOTING|OPTIMIZED (final OR after the swap). Never cleared.
+// NB: full-word stores to `flags` are only legal at codeinst construction,
+// before any promotion can be enqueued; do NOT add new full-word stores.
+// See contrib/tiered_compilation_plan.md
+#define JL_CI_FLAGS_TIER_PROMOTING           0b00010000
+#define JL_CI_FLAGS_TIER_OPTIMIZED           0b00100000
 
 typedef struct _jl_code_instance_t {
     JL_DATA_TYPE
@@ -524,6 +534,8 @@ typedef struct _jl_code_instance_t {
                             // & 0b010 == invokeptr matches specptr
                             // & 0b100 == From image
                             // & 0b1000 == native_cache_valid
+                            // & 0b10000 == tier promotion in progress (one-shot)
+                            // & 0b100000 == tier promotion has installed T1 code
     _Atomic(uint8_t) precompile;  // if set, this will be added to the output system image
     _Atomic(jl_callptr_t) invoke; // jlcall entry point usually, but if this codeinst belongs to an OC Method, then this is an jl_fptr_args_t fptr1 instead, unless it is not, because it is a special token object instead
     union _jl_generic_specptr_t {

@@ -390,6 +390,50 @@ function start_profile_listener()
     ccall(:jl_set_peek_cond, Cvoid, (Ptr{Cvoid},), cond.handle)
 end
 
+# Tiered compilation worker. Drains the queue populated by jl_tier_enqueue
+# (in src/tiered.c). For each popped CodeInstance, tries the real recompile
+# path (jl_tier_compile_and_swap); falls back to marking the CI OPTIMIZED if
+# the recompile bailed out (e.g. inferred source no longer available).
+function _tier_worker_loop(cond::AsyncCondition)
+    try
+        while _trywait(cond)
+            while true
+                ptr = ccall(:jl_tier_worker_pop, Ptr{Cvoid}, ())
+                ptr == C_NULL && break
+                ok = ccall(:jl_tier_compile_and_swap, Cint, (Ptr{Cvoid},), ptr)
+                ok == 0 && ccall(:jl_tier_mark_optimized, Cint, (Ptr{Cvoid},), ptr)
+            end
+        end
+    catch ex
+        isa(ex, InterruptException) || @error "Tier worker crashed" exception=ex,catch_backtrace()
+    end
+    nothing
+end
+
+function start_tier_worker()
+    get_bool_env("JULIA_TIER_WORKER", true) === true || return
+    # Keep inferred IR on CodeInstances so the worker can re-emit at T1
+    # without re-inferring (which would mutate mi->cache and corrupt
+    # in-progress pkgimage serialization).
+    ccall(:jl_set_type_infer_preserve_ir, Cvoid, (Int8,), 1)
+    cond = AsyncCondition()
+    uv_unref(cond.handle)
+    ccall(:jl_tier_set_wakeup, Cvoid, (Ptr{Cvoid},), cond.handle)
+    # Worker runs on the :interactive pool so it does not contend with the
+    # workload thread for the default pool (in particular, precompile
+    # children are launched with --threads=1,1 specifically for this).
+    t = errormonitor(Threads.@spawn :interactive _tier_worker_loop(cond))
+    atexit() do
+        ccall(:jl_tier_set_wakeup, Cvoid, (Ptr{Cvoid},), C_NULL)
+        close(cond)
+        t === current_task() || _wait(t)
+    end
+    finalizer(cond) do c
+        ccall(:jl_tier_set_wakeup, Cvoid, (Ptr{Cvoid},), C_NULL)
+    end
+    nothing
+end
+
 function __init__()
     # Base library init
     global _atexit_hooks_finished = false
@@ -413,6 +457,7 @@ function __init__()
         # triggering a profile via signals is not implemented on windows
         start_profile_listener()
     end
+    start_tier_worker()
     _require_world_age[] = get_world_counter()
     # Prevent spawned Julia process from getting stuck waiting on Tracy to connect.
     delete!(ENV, "JULIA_WAIT_FOR_TRACY")

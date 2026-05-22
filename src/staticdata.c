@@ -1661,8 +1661,11 @@ static void jl_write_values(jl_serializer_state *s) JL_GC_DISABLED
                 }
                 jl_atomic_store_relaxed(&newci->time_compile, 0.0);
                 jl_atomic_store_relaxed(&newci->invoke, NULL);
-                // preserve only JL_CI_FLAGS_NATIVE_CACHE_VALID bits
-                jl_atomic_store_relaxed(&newci->flags, jl_atomic_load_relaxed(&newci->flags) & JL_CI_FLAGS_NATIVE_CACHE_VALID);
+                // preserve NATIVE_CACHE_VALID, and TIER_OPTIMIZED as PGO
+                // signal (which methods were hot during precompile). Strip
+                // TIER_PROMOTING — that's transient JIT-worker state.
+                jl_atomic_store_relaxed(&newci->flags, jl_atomic_load_relaxed(&newci->flags) &
+                    (JL_CI_FLAGS_NATIVE_CACHE_VALID | JL_CI_FLAGS_TIER_OPTIMIZED));
                 jl_atomic_store_relaxed(&newci->specptr.fptr, NULL);
                 uintptr_t fptr_type = JL_INVOKE_SPECSIG;
                 int8_t builtin_id = 0;
@@ -3229,6 +3232,12 @@ JL_DLLEXPORT void jl_create_system_image(void **_native_data, jl_array_t *workli
                                          ios_t **s, ios_t **z, jl_array_t **udeps, int64_t *srctextpos, jl_array_t *module_init_order)
 {
     JL_TIMING(SYSIMG_DUMP, SYSIMG_DUMP);
+
+    // Drain any pending T0→T1 promotions before snapshotting native code,
+    // so hot CodeInstances land in the artifact with their optimized
+    // specptr rather than the baseline T0 code. No-op when tiering is off
+    // or the queue is empty (i.e. always a no-op for the sysimage build).
+    jl_tier_drain();
 
     // iff emit_split
     // write header and src_text to one file f/s

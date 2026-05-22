@@ -457,6 +457,27 @@
     XX(jl_set_ptls_rng) \
     XX(jl_throw) \
     XX(jl_throw_out_of_memory_error) \
+    XX(jl_tier_enqueue) \
+    XX(jl_tier_enqueue_mi) \
+    XX(jl_tier_get_stats) \
+    XX(jl_tier_get_queue_stats) \
+    XX(jl_tier_get_swaps) \
+    XX(jl_tier_reset_stats) \
+    XX(jl_tier_set_debug) \
+    XX(jl_tier_get_optlevel_override) \
+    XX(jl_tier_set_optlevel_override) \
+    XX(jl_tier_get_t0_optlevel) \
+    XX(jl_tier_set_t0_optlevel) \
+    XX(jl_tier_t0_interpret_enabled) \
+    XX(jl_tier_set_t0_interpret) \
+    XX(jl_tier_get_threshold) \
+    XX(jl_tier_set_threshold) \
+    XX(jl_tier_init) \
+    XX(jl_tier_set_wakeup) \
+    XX(jl_tier_worker_pop) \
+    XX(jl_tier_drain) \
+    XX(jl_tier_promote_swap) \
+    XX(jl_tier_mark_optimized) \
     XX(jl_too_few_args) \
     XX(jl_too_many_args) \
     XX(jl_toplevel_eval) \
@@ -535,6 +556,7 @@
     YY(jl_register_fptrs) \
     YY(jl_generate_fptr_for_unspecialized) \
     YY(jl_compile_codeinst) \
+    YY(jl_tier_compile_and_swap) \
     YY(jl_teardown_codegen) \
     YY(jl_jit_total_bytes) \
     YY(jl_create_native) \
