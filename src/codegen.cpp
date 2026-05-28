@@ -770,6 +770,17 @@ static const auto jladoptthread_func = new JuliaFunction<>{
     jlpgcstack_func->_attrs,
 };
 
+// Tiered compilation: prologue hook. The MI is emitted via
+// literal_pointer_val so the standard relocated-GV path is used — the
+// pointer survives AOT (pkgimage) serialization.
+static const auto jltierenqueue_mi_func = new JuliaFunction<>{
+    XSTR(jl_tier_enqueue_mi),
+    [](LLVMContext &C) {
+        return FunctionType::get(Type::getVoidTy(C), {getPointerTy(C)}, false);
+    },
+    nullptr,
+};
+
 
 // important functions
 // Symbols are not gc-tracked, but we'll treat them as callee rooted anyway,
@@ -7016,6 +7027,21 @@ static void allocate_gc_frame(jl_codectx_t &ctx, BasicBlock *b0, bool or_new=fal
         ctx.pgcstack = ctx.topalloca;
 }
 
+// Tiered compilation prologue gate. Default ON; disable with
+// `JULIA_TIER_CODEGEN=0`. Read once and cached; we never need to flip it
+// during a run.
+static int tier_codegen_enabled() JL_NOTSAFEPOINT
+{
+    static int cached = -1;
+    int v = cached;
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("JULIA_TIER_CODEGEN");
+        v = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+        cached = v;
+    }
+    return v;
+}
+
 static Value *get_current_task(jl_codectx_t &ctx)
 {
     return get_current_task_from_pgcstack(ctx.builder, ctx.pgcstack);
@@ -8979,6 +9005,26 @@ static jl_llvm_functions_t
     if (out.safepoint_on_entry && JL_FEAT_TEST(ctx, safepoint_on_entry))
         emit_gc_safepoint(ctx.builder, ctx.types().T_size, get_current_ptls(ctx), ctx.tbaa().tbaa_const);
 
+    // Tiered compilation: emit a call to jl_tier_enqueue_mi(mi) at the
+    // entry block. Gated by JULIA_TIER_CODEGEN. Only emit for real Julia
+    // methods (skip toplevel thunks and OpaqueClosures). Suppressed only
+    // during the sysimage build itself — that's the bootstrap path
+    // (`--output-o` with no `--output-ji`) that builds
+    // basecompiler.dylib / sysimage.so and would otherwise recurse
+    // before the tier runtime is initialized.
+    // For pkgimage builds (Pkg launches the child with BOTH `--output-o`
+    // and `--output-ji`) we DO want the prologue so the user's
+    // PrecompileTools workload promotes hot CIs to T1 during the
+    // precompile run; the pkgimage then bakes in whichever tier each CI
+    // reached. The `mi` argument is emitted via the standard relocated
+    // pointer path so it survives AOT serialization.
+    int is_sysimage_bootstrap = (jl_options.outputo != NULL && jl_options.outputji == NULL);
+    if (tier_codegen_enabled() && !is_sysimage_bootstrap &&
+            lam->def.method != NULL && jl_is_method(lam->def.method)) {
+        Value *mi_arg = literal_pointer_val(ctx, (jl_value_t*)lam);
+        ctx.builder.CreateCall(prepare_call(jltierenqueue_mi_func), {mi_arg});
+    }
+
     Value *last_age = NULL;
     Value *world_age_field = NULL;
     if (ctx.is_opaque_closure) {
@@ -10391,6 +10437,7 @@ static void init_jit_functions(void)
     add_named_global(jlgetworld_global, &jl_world_counter);
     add_named_global("__stack_chk_fail", &__stack_chk_fail);
     add_named_global(jlpgcstack_func, (void*)NULL);
+    add_named_global(jltierenqueue_mi_func, (void*)&jl_tier_enqueue_mi);
     add_named_global(jlerror_func, &jl_error);
     add_named_global(jlatomicerror_func, &jl_atomic_error);
     add_named_global(jlthrow_func, &jl_throw);

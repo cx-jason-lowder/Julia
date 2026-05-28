@@ -706,6 +706,14 @@ JL_DLLEXPORT void jl_set_module_optlevel(jl_module_t *self, int lvl)
 
 JL_DLLEXPORT int jl_get_module_optlevel(jl_module_t *m)
 {
+    // Per-thread override (set by tier worker for T1 -O3) wins over everything.
+    int override = jl_tier_get_optlevel_override();
+    if (override >= 0)
+        return override;
+    // Global T0 baseline override (e.g. -O0 for fast first-time codegen).
+    int t0 = jl_tier_get_t0_optlevel();
+    if (t0 >= 0)
+        return t0;
     int lvl = m->optlevel;
     while (lvl == -1 && m->parent != m && m != jl_base_module) {
         m = m->parent;

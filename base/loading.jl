@@ -3359,7 +3359,7 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
                                $(have_color === nothing ? "--color=auto" : have_color ? "--color=yes" : "--color=no")
                                -`,
                               "OPENBLAS_NUM_THREADS" => 1,
-                              "JULIA_NUM_THREADS" => 1),
+                              "JULIA_NUM_THREADS" => "1,1"),
                        stderr = internal_stderr, stdout = internal_stdout),
               "w", stdout)
     # write data over stdin to avoid the (unlikely) case of exceeding max command line size

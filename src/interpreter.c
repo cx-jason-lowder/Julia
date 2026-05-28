@@ -769,6 +769,10 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
 {
     interpreter_state *s;
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
+    // Tiered compilation probe: bump the per-CI counter; once it crosses
+    // the threshold the worker compiles at -O3 and atomically swaps in
+    // the native invoke. Cheap no-op once the CI is OPTIMIZED.
+    jl_tier_enqueue_mi(mi);
     jl_task_t *ct = jl_current_task;
     size_t world = ct->world_age;
     jl_code_info_t *src = NULL;

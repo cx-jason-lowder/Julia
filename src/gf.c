@@ -750,7 +750,20 @@ JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi JL_ROOTING_ARGUMEN
                                      jl_code_instance_t *ci JL_ROOTED_ARGUMENT JL_MAYBE_UNROOTED)
 {
     JL_GC_PUSH1(&ci);
-    if (jl_is_method(mi->def.method))
+    int is_method = jl_is_method(mi->def.method);
+    // T0-as-interpreter: when JULIA_TIER_T0_INTERPRET=1 and we're not the
+    // tier worker, install jl_fptr_interpret_call on freshly-inferred CIs
+    // before any codegen path sees them. With invoke set and specptr=NULL,
+    // callers' codegen emits indirect jl_invoke instead of reserving a JIT
+    // symbol, so the CI is never batched into another module's
+    // materialization unit. The interpreter prologue probes via
+    // jl_tier_enqueue_mi, so the worker still promotes hot CIs to native.
+    if (is_method && jl_tier_t0_interpret_enabled() &&
+            jl_tier_get_optlevel_override() < 0) {
+        jl_callptr_t prev = NULL;
+        jl_atomic_cmpswap_acqrel(&ci->invoke, &prev, jl_fptr_interpret_call_addr);
+    }
+    if (is_method)
         JL_LOCK(&mi->def.method->writelock);
     // Set native_cache_valid bit when inserting into cache
     jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_NATIVE_CACHE_VALID);

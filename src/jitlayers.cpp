@@ -504,7 +504,8 @@ extern "C" JL_DLLEXPORT_CODEGEN
 int jl_compile_codeinst_impl(jl_code_instance_t *ci)
 {
     int newly_compiled = 0;
-    if (!jl_is_compiled_codeinst(ci)) {
+    int already_compiled = jl_is_compiled_codeinst(ci);
+    if (!already_compiled) {
         ++SpecFPtrCount;
         uint64_t start = jl_typeinf_timing_begin();
         jl_ExecutionEngine->publishCIs(ci, true);
@@ -512,6 +513,196 @@ int jl_compile_codeinst_impl(jl_code_instance_t *ci)
         newly_compiled = 1;
     }
     return newly_compiled;
+}
+
+// Tiered compilation: re-emit `ci` into a fresh LLVM module and atomically
+// swap its (invoke, specptr) using `jl_tier_promote_swap`. The original CI's
+// JIT-published symbols are left in place — we never call publishCIs here,
+// so the per-CI cmpswap in `jl_publish_compiled_ci` never sees a second
+// install. The caller must have won the PROMOTING CAS via `jl_tier_enqueue`.
+//
+// Returns 1 on a successful swap, 0 otherwise (no source available, codegen
+// failed, symbol lookup failed, or the swap precondition wasn't met).
+//
+// Limitations of this initial implementation:
+//   * Requires `ci->inferred` to still be present (not dropped to jl_nothing).
+//   * Re-emits at -O3 via a per-thread optlevel override consulted by
+//     `jl_get_module_optlevel` (the only path codegen uses for opt level).
+extern "C" JL_DLLEXPORT_CODEGEN
+int jl_tier_compile_and_swap_impl(jl_code_instance_t *ci)
+{
+    static int tier_debug = -1;
+    if (tier_debug < 0) {
+        const char *env = getenv("JULIA_TIER_DEBUG");
+        tier_debug = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    if (ci == NULL) {
+        if (tier_debug) jl_safe_printf("[tier] swap-fail: null ci\n");
+        return 0;
+    }
+    jl_value_t *inferred_raw = jl_atomic_load_relaxed(&ci->inferred);
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+
+    // T1 re-codegen runs at -O3 regardless of the module's declared
+    // optlevel. Restored unconditionally before returning.
+    int prev_optlevel = jl_tier_get_optlevel_override();
+    jl_tier_set_optlevel_override(3);
+
+    // If the CI dropped its inferred source after T0 codegen, re-infer to
+    // recover it. The returned CI may differ from `ci`; we can still use
+    // its source as long as the inferred `rettype` matches, because the
+    // specsig ABI of our emission for `ci` is determined by `ci`'s rettype
+    // + signature. A mismatch would corrupt callers bound to `ci`'s invoke
+    // pointer, so we bail in that case.
+    //
+    // Skip re-infer entirely when generating output (pkgimage/sysimage
+    // build): jl_type_infer mutates mi->cache, which races with the
+    // serializer walking that cache. CIs whose source survives — which
+    // includes the PrecompileTools workload case we care about — still
+    // get promoted via the path below.
+    jl_code_instance_t *src_ci = ci;
+    jl_code_info_t *src = NULL;
+    JL_GC_PUSH2(&src_ci, &src);
+    if ((inferred_raw == NULL || inferred_raw == jl_nothing) && !jl_generating_output()) {
+        size_t world = jl_atomic_load_relaxed(&ci->min_world);
+        if (world == 0)
+            world = jl_get_world_counter();
+        // preserve_ir=1: transform_result_for_cache drops source for
+        // non-inlineable funcs unless this is set.
+        int8_t prev_preserve = jl_get_type_infer_preserve_ir();
+        jl_set_type_infer_preserve_ir(1);
+        jl_code_instance_t *fresh = jl_type_infer(mi, world, SOURCE_MODE_GET_SOURCE, 0);
+        jl_set_type_infer_preserve_ir(prev_preserve);
+        if (fresh != NULL && (fresh == ci || fresh->rettype == ci->rettype)) {
+            src_ci = fresh;
+            inferred_raw = jl_atomic_load_relaxed(&fresh->inferred);
+            if (tier_debug) jl_safe_printf("[tier] reinfer ci=%p fresh=%p inferred=%p\n",
+                                           (void*)ci, (void*)fresh, (void*)inferred_raw);
+        }
+        else if (tier_debug) {
+            jl_safe_printf("[tier] swap-fail: reinfer rettype mismatch ci=%p fresh=%p\n",
+                           (void*)ci, (void*)fresh);
+        }
+    }
+    if (inferred_raw == NULL || inferred_raw == jl_nothing) {
+        if (tier_debug) jl_safe_printf("[tier] swap-fail: no inferred ci=%p (after re-infer)\n",
+                                       (void*)ci);
+        JL_GC_POP();
+        jl_tier_set_optlevel_override(prev_optlevel);
+        return 0;
+    }
+
+    int success = 0;
+    if (jl_is_code_info(inferred_raw)) {
+        src = (jl_code_info_t*)inferred_raw;
+    }
+    else if (jl_is_string(inferred_raw) && jl_is_method(mi->def.method)) {
+        src = jl_uncompress_ir(mi->def.method, src_ci, inferred_raw);
+    }
+    if (src != NULL && jl_is_code_info(src)) {
+        const char *name = name_from_method_instance(mi);
+        auto ctx = std::make_unique<LLVMContext>();
+        auto &dl = jl_ExecutionEngine->getDataLayout();
+        auto &tt = jl_ExecutionEngine->getTargetTriple();
+        auto mod = jl_create_llvm_module(name, *ctx, dl, tt);
+        jl_codegen_output_t out{*mod};
+        out.get_context().setDiscardValueNames(true);
+        out.imaging_mode = false;
+        out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
+        JL_GC_PUSH1(&out.temporary_roots);
+
+        auto decls = jl_emit_codeinst(out, ci, src); // contains safepoints
+        if (decls) {
+            jl_promote_method_roots(out, mi);
+            emit_always_inline(out, jl_get_method_ir); // contains safepoints
+
+            // The names jl_emit_codeinst produced collide with the symbols
+            // already published in JD by the original T0 emission. Rename
+            // them with a fresh suffix and force ExternalLinkage so the
+            // module's global_objects export path in JLMaterializationUnit
+            // publishes them (the ci_funcs export path is gated on the CI
+            // not being already-compiled).
+            static _Atomic(uint64_t) tier_uniq{0};
+            uint64_t uniq = jl_atomic_fetch_add_relaxed(&tier_uniq, 1);
+            if (decls->invoke && !decls->invoke->isDeclaration()) {
+                decls->invoke->setName(decls->invoke->getName() + Twine(".t1.") + Twine(uniq));
+                decls->invoke->setLinkage(GlobalValue::ExternalLinkage);
+                decls->invoke->setVisibility(GlobalValue::DefaultVisibility);
+            }
+            if (decls->specptr && !decls->specptr->isDeclaration()) {
+                decls->specptr->setName(decls->specptr->getName() + Twine(".t1.") + Twine(uniq));
+                decls->specptr->setLinkage(GlobalValue::ExternalLinkage);
+                decls->specptr->setVisibility(GlobalValue::DefaultVisibility);
+            }
+
+            // Snapshot symbol names + invoke_api before out.finish() moves
+            // the module and invalidates Function* pointers.
+            std::string invoke_name = decls->invoke
+                ? decls->invoke->getName().str() : std::string();
+            std::string specptr_name = decls->specptr
+                ? decls->specptr->getName().str() : std::string();
+            jl_invoke_api_t invoke_api = decls->invoke_api;
+
+            out.temporary_roots = NULL;
+            JL_GC_POP(); // out.temporary_roots
+
+            // Don't go through the ci_funcs export path (it filters out
+            // already-compiled CIs). Our renamed symbols are picked up by
+            // the global_objects scan in JLMaterializationUnit::Create.
+            bool had_ci_funcs = !out.ci_funcs.empty();
+            out.ci_funcs.clear();
+
+            if (had_ci_funcs) {
+                emit_llvmcall_modules(out);
+                auto &ES = jl_ExecutionEngine->getExecutionSession();
+                jl_emitted_output_t emitted = out.finish(
+                    std::move(ctx), std::move(mod), *ES.getSymbolStringPool());
+                jl_ExecutionEngine->addOutput(std::move(emitted));
+
+                // Synchronous symbol lookups block until materialization.
+                void *new_specptr = specptr_name.empty() ? NULL :
+                    (void*)jl_ExecutionEngine->getFunctionAddress(specptr_name);
+                void *new_invoke_raw = invoke_name.empty() ? NULL :
+                    (void*)jl_ExecutionEngine->getFunctionAddress(invoke_name);
+                jl_callptr_t new_invoke = invoke_api == JL_INVOKE_SPECSIG
+                    ? (jl_callptr_t)new_invoke_raw
+                    : jl_invoke_api_callptr(invoke_api);
+
+                if (tier_debug)
+                    jl_safe_printf("[tier] swap-attempt ci=%p api=%d invoke_sym=%s spec_sym=%s "
+                                   "invoke_addr=%p spec_addr=%p\n",
+                                   (void*)ci, (int)invoke_api,
+                                   invoke_name.empty() ? "(none)" : invoke_name.c_str(),
+                                   specptr_name.empty() ? "(none)" : specptr_name.c_str(),
+                                   (void*)new_invoke, new_specptr);
+
+                if (new_invoke != NULL) {
+                    success = jl_tier_promote_swap(ci, new_invoke, new_specptr);
+                    // Drop inferred source on successful promotion: T1 code
+                    // is now installed, so source is no longer needed and
+                    // would otherwise keep memory + serialized bytes alive.
+                    if (success)
+                        jl_atomic_store_release(&ci->inferred, jl_nothing);
+                }
+                else if (tier_debug)
+                    jl_safe_printf("[tier] swap-fail: invoke lookup NULL ci=%p\n", (void*)ci);
+            }
+            else if (tier_debug) {
+                jl_safe_printf("[tier] swap-fail: empty ci_funcs ci=%p\n", (void*)ci);
+            }
+        }
+        else {
+            out.temporary_roots = NULL;
+            JL_GC_POP(); // out.temporary_roots
+            if (tier_debug) jl_safe_printf("[tier] swap-fail: jl_emit_codeinst returned empty ci=%p\n", (void*)ci);
+        }
+    }
+    else if (tier_debug) {
+        jl_safe_printf("[tier] swap-fail: src null/uncompress failed ci=%p\n", (void*)ci);
+    }
+    JL_GC_POP(); // src_ci, src
+    jl_tier_set_optlevel_override(prev_optlevel);
+    return success;
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN

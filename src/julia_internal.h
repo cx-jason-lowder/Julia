@@ -798,6 +798,7 @@ typedef union {
 // Also defined in typeinfer.jl - See documentation there.
 #define SOURCE_MODE_NOT_REQUIRED            0x0
 #define SOURCE_MODE_ABI                     0x1
+#define SOURCE_MODE_GET_SOURCE              0xf
 
 #define METHOD_SIG_LATEST_WHICH             0b0001
 #define METHOD_SIG_LATEST_ONLY              0b0010
@@ -2174,6 +2175,8 @@ JL_DLLEXPORT uint32_t jl_crc32c(uint32_t crc, const char *buf, size_t len);
 
 JL_DLLIMPORT void jl_generate_fptr_for_unspecialized(jl_code_instance_t *unspec);
 JL_DLLIMPORT int jl_compile_codeinst(jl_code_instance_t *unspec);
+JL_DLLIMPORT int jl_tier_compile_and_swap(jl_code_instance_t *ci);
+JL_DLLEXPORT void jl_tier_drain(void);
 JL_DLLIMPORT void jl_emit_codeinsts_to_jit(jl_code_instance_t **codeinsts, jl_code_info_t **srcs, int len);
 
 typedef struct {
@@ -2212,6 +2215,34 @@ JL_DLLIMPORT int jl_getFunctionInfo(jl_frame_t **frames, uintptr_t pointer, int 
 JL_DLLIMPORT uint64_t jl_getUnwindInfo(uint64_t dwBase);
 JL_DLLIMPORT void jl_jit_register_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
 JL_DLLIMPORT void jl_jit_unregister_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
+
+// Tiered compilation (see contrib/tiered_compilation_plan.md).
+// `jl_tier_enqueue` is the entry point for promotion candidates. It performs
+// a one-shot CAS on the PROMOTING flag bit: at most one call per `ci`
+// observes the win. Callable from JIT'd code and from the runtime; must not
+// allocate or take the GC lock on the fast path. Thread-safe.
+JL_DLLEXPORT void jl_tier_enqueue(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_enqueue_mi(jl_method_instance_t *mi) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_set_debug(int enabled) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_get_stats(uint64_t *calls, uint64_t *wins) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_get_queue_stats(uint64_t *pushes, uint64_t *pops, uint64_t *drops) JL_NOTSAFEPOINT;
+JL_DLLEXPORT uint64_t jl_tier_get_swaps(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_reset_stats(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_tier_get_optlevel_override(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_set_optlevel_override(int lvl) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_tier_get_t0_optlevel(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_set_t0_optlevel(int lvl) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_tier_t0_interpret_enabled(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_set_t0_interpret(int enabled) JL_NOTSAFEPOINT;
+JL_DLLEXPORT uint32_t jl_tier_get_threshold(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_set_threshold(uint32_t n) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_init(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_tier_set_wakeup(struct uv_async_s *async) JL_NOTSAFEPOINT;
+JL_DLLEXPORT jl_code_instance_t *jl_tier_worker_pop(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_tier_promote_swap(jl_code_instance_t *ci,
+                                      jl_callptr_t new_invoke,
+                                      void *new_specptr) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_tier_mark_optimized(jl_code_instance_t *ci) JL_NOTSAFEPOINT;
 
 #ifdef __cplusplus
 }
