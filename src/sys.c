@@ -484,6 +484,63 @@ JL_DLLEXPORT int jl_effective_threads(void) JL_NOTSAFEPOINT
     return available_parallelism < cpu_threads ? available_parallelism : cpu_threads;
 }
 
+// -- precompile imaging jobserver --
+// A named-semaphore token pool created by the orchestrating precompile process
+// and shared with worker subprocesses to bound the total number of AOT codegen
+// threads across all parallel workers (see JuliaLang/julia#58591). Workers open
+// the semaphore by name (passed via the JULIA_IMAGE_JOBSERVER env var) and
+// acquire tokens at the start of their imaging phase. The client side lives in
+// aotcompile.cpp.
+
+static char jl_image_jobserver_name[64];
+#ifdef _OS_WINDOWS_
+static HANDLE jl_image_jobserver_sem = NULL;
+#else
+#include <semaphore.h>
+static sem_t *jl_image_jobserver_sem = SEM_FAILED;
+#endif
+
+// Create the jobserver with `ntokens` tokens. Returns its name on success (for
+// export to workers via the environment), or NULL on failure.
+JL_DLLEXPORT const char *jl_image_jobserver_create(int ntokens) JL_NOTSAFEPOINT
+{
+    if (ntokens < 1)
+        ntokens = 1;
+#ifdef _OS_WINDOWS_
+    snprintf(jl_image_jobserver_name, sizeof(jl_image_jobserver_name),
+             "jl_img_%lu", (unsigned long)GetCurrentProcessId());
+    jl_image_jobserver_sem = CreateSemaphoreA(NULL, ntokens, ntokens, jl_image_jobserver_name);
+    if (jl_image_jobserver_sem == NULL)
+        return NULL;
+#else
+    // Name must start with '/' and stay short (macOS limits names to ~31 chars).
+    snprintf(jl_image_jobserver_name, sizeof(jl_image_jobserver_name),
+             "/jl_img_%ld", (long)getpid());
+    sem_unlink(jl_image_jobserver_name); // clear any stale instance from a crashed run
+    jl_image_jobserver_sem = sem_open(jl_image_jobserver_name, O_CREAT | O_EXCL, 0600, (unsigned)ntokens);
+    if (jl_image_jobserver_sem == SEM_FAILED)
+        return NULL;
+#endif
+    return jl_image_jobserver_name;
+}
+
+// Tear down the jobserver created by jl_image_jobserver_create.
+JL_DLLEXPORT void jl_image_jobserver_destroy(void) JL_NOTSAFEPOINT
+{
+#ifdef _OS_WINDOWS_
+    if (jl_image_jobserver_sem != NULL) {
+        CloseHandle(jl_image_jobserver_sem);
+        jl_image_jobserver_sem = NULL;
+    }
+#else
+    if (jl_image_jobserver_sem != SEM_FAILED) {
+        sem_close(jl_image_jobserver_sem);
+        sem_unlink(jl_image_jobserver_name);
+        jl_image_jobserver_sem = SEM_FAILED;
+    }
+#endif
+}
+
 
 // -- high resolution timers --
 // Returns time in nanosec

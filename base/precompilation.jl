@@ -7,6 +7,26 @@ using Base: CoreLogging, PkgId, UUID, SHA1, StaleCacheKey, parsed_toml, project_
 const Config = Pair{Cmd, Base.CacheFlags}
 const PkgConfig = Tuple{PkgId,Config}
 
+# --- Imaging jobserver (JuliaLang/julia#58591) -------------------------------
+# Create a token pool shared with precompile worker subprocesses to bound the
+# total number of AOT codegen threads across all parallel workers. A lone worker
+# can expand to all cores, while concurrent workers share the fixed pool instead
+# of each independently claiming half the cores. Returns the jobserver name on
+# success (and exports it to workers via the environment), or `nothing`.
+function setup_image_jobserver!(ntokens::Int)
+    namep = ccall(:jl_image_jobserver_create, Ptr{UInt8}, (Cint,), ntokens)
+    namep == C_NULL && return nothing
+    name = unsafe_string(namep)
+    ENV["JULIA_IMAGE_JOBSERVER"] = name
+    return name
+end
+
+function teardown_image_jobserver!()
+    ccall(:jl_image_jobserver_destroy, Cvoid, ())
+    delete!(ENV, "JULIA_IMAGE_JOBSERVER")
+    return nothing
+end
+
 ## PrecompileJob
 
 # Per-package compilation status and associated state.
@@ -2608,6 +2628,16 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         nothing
     end
 
+    # Share a fixed pool of AOT codegen threads across the parallel workers so a
+    # lone long-tail job can use all cores without concurrent jobs oversubscribing
+    # the machine. Skipped when running a single task or when the user has pinned
+    # JULIA_IMAGE_THREADS (which the workers honor as a hard override).
+    image_jobserver = if num_tasks > 1 && !haskey(ENV, "JULIA_IMAGE_THREADS")
+        setup_image_jobserver!(Sys.EFFECTIVE_CPU_THREADS)
+    else
+        nothing
+    end
+
     try
         if !_from_loading
             @lock Base.require_lock begin
@@ -2642,6 +2672,7 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         s.interrupted_or_done = true
         notify(s.first_started)
         peak_rss_timer === nothing || close(peak_rss_timer)
+        image_jobserver === nothing || teardown_image_jobserver!()
     end
 end
 

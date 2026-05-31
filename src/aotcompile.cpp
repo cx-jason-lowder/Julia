@@ -58,11 +58,92 @@ using namespace llvm;
 #include "julia_assert.h"
 #include "processor.h"
 
+#ifdef _OS_WINDOWS_
+#include <windows.h>
+#else
+#include <semaphore.h>
+#include <fcntl.h>
+#endif
+
 #ifdef USE_TRACY
 #include "tracy/TracyC.h"
 #endif
 
 #define DEBUG_TYPE "julia_aotcompile"
+
+// Client for the precompile imaging jobserver (see JuliaLang/julia#58591). The
+// orchestrating precompile process creates a named semaphore whose token count
+// bounds the total number of AOT codegen threads across all parallel workers.
+// Each worker opens it by name (via the JULIA_IMAGE_JOBSERVER env var) and, at
+// the start of its imaging phase, acquires as many tokens as it can without
+// blocking. A lone worker thus expands to all available cores, while concurrent
+// workers share the fixed pool instead of each independently claiming cores/2.
+namespace {
+struct JobserverClient {
+#ifdef _OS_WINDOWS_
+    HANDLE sem = NULL;
+#else
+    sem_t *sem = SEM_FAILED;
+#endif
+    bool open() {
+        const char *name = getenv("JULIA_IMAGE_JOBSERVER");
+        if (!name || !*name)
+            return false;
+#ifdef _OS_WINDOWS_
+        sem = OpenSemaphoreA(SEMAPHORE_MODIFY_STATE | SYNCHRONIZE, FALSE, name);
+        return sem != NULL;
+#else
+        sem = sem_open(name, 0);
+        return sem != SEM_FAILED;
+#endif
+    }
+    bool active() const {
+#ifdef _OS_WINDOWS_
+        return sem != NULL;
+#else
+        return sem != SEM_FAILED;
+#endif
+    }
+    // Acquire up to `want` tokens without blocking; returns the number acquired.
+    unsigned acquire(unsigned want) {
+        if (!active())
+            return 0;
+        unsigned got = 0;
+        for (; got < want; got++) {
+#ifdef _OS_WINDOWS_
+            if (WaitForSingleObject(sem, 0) != WAIT_OBJECT_0)
+                break;
+#else
+            if (sem_trywait(sem) != 0)
+                break;
+#endif
+        }
+        return got;
+    }
+    void release(unsigned n) {
+        if (!active())
+            return;
+        for (unsigned i = 0; i < n; i++) {
+#ifdef _OS_WINDOWS_
+            ReleaseSemaphore(sem, 1, NULL);
+#else
+            sem_post(sem);
+#endif
+        }
+    }
+    void close() {
+        if (!active())
+            return;
+#ifdef _OS_WINDOWS_
+        CloseHandle(sem);
+        sem = NULL;
+#else
+        sem_close(sem);
+        sem = SEM_FAILED;
+#endif
+    }
+};
+} // namespace
 
 STATISTIC(CreateNativeCalls, "Number of jl_create_native calls made");
 STATISTIC(CreateNativeMethods, "Number of methods compiled for jl_create_native");
@@ -1945,7 +2026,8 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
     return outputs;
 }
 
-static unsigned compute_image_thread_count(const ModuleInfo &info) {
+static unsigned compute_image_thread_count(const ModuleInfo &info, bool jobserver_active, bool &explicit_override) {
+    explicit_override = false;
     // 32-bit systems are very memory-constrained
 #ifdef _P32
     LLVM_DEBUG(dbgs() << "32-bit systems are restricted to a single thread\n");
@@ -1960,7 +2042,12 @@ static unsigned compute_image_thread_count(const ModuleInfo &info) {
         return 1;
     }
 
-    unsigned threads = std::max(jl_effective_threads() / 2, 1);
+    // With a jobserver coordinating across parallel workers, aim for all
+    // effective cores (the jobserver bounds the actual total); otherwise fall
+    // back to the conservative half-cores default to avoid oversubscription.
+    unsigned threads = jobserver_active
+        ? std::max(jl_effective_threads(), 1)
+        : std::max(jl_effective_threads() / 2, 1);
 
     auto max_threads = info.globals / 100;
     if (max_threads < threads) {
@@ -1998,6 +2085,10 @@ static unsigned compute_image_thread_count(const ModuleInfo &info) {
     }
 
     threads = std::max(threads, 1u);
+
+    // An explicit JULIA_IMAGE_THREADS request takes precedence over the
+    // jobserver: honor the user's fixed count rather than rationing tokens.
+    explicit_override = env_threads_set;
 
     return threads;
 }
@@ -2143,6 +2234,13 @@ void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
     unsigned nfvars = 0;
     unsigned ngvars = 0;
 
+    // Coordinate AOT codegen parallelism with other precompile workers via the
+    // imaging jobserver (JuliaLang/julia#58591). Tokens acquired here cap the
+    // shard count and are held for the duration of the text-module emission.
+    JobserverClient jobserver;
+    jobserver.open();
+    unsigned jobserver_tokens = 0;
+
     // Reset the target triple to make sure it matches the new target machine
 
     {
@@ -2187,7 +2285,14 @@ void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                 << "    clones: " << module_info.clones << "\n"
                 << "    weight: " << module_info.weight << "\n"
             );
-            threads = compute_image_thread_count(module_info);
+            bool explicit_threads = false;
+            threads = compute_image_thread_count(module_info, jobserver.active(), explicit_threads);
+            if (jobserver.active() && !explicit_threads && threads > 1) {
+                // Reserve one implicit token for this worker and ration the rest
+                // from the shared pool; a lone worker expands to all cores.
+                jobserver_tokens = jobserver.acquire(threads - 1);
+                threads = 1 + jobserver_tokens;
+            }
             LLVM_DEBUG(dbgs() << "Using " << threads << " to emit aot image\n");
             nfvars = data->jl_sysimg_fvars.size();
             ngvars = data->jl_sysimg_gvars.size();
@@ -2237,6 +2342,12 @@ void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
             delete data;
         });
     }
+
+    // Return imaging tokens to the shared pool now that the multithreaded
+    // text-module emission is complete.
+    if (jobserver_tokens)
+        jobserver.release(jobserver_tokens);
+    jobserver.close();
 
     if (params->emit_metadata) {
         JL_TIMING(NATIVE_AOT, NATIVE_Metadata);
