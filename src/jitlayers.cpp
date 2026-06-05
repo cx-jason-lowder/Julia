@@ -844,25 +844,46 @@ public:
         Interface I;
         auto &Syms = I.SymbolFlags;
         SmallSet<SymbolStringPtr, 2> CISyms;
+        SmallVector<
+            std::pair<jl_code_instance_t *, jl_codeinst_funcs_t<orc::SymbolStringPtr>>, 2>
+            DeadCIs;
         for (auto &[CI, Funcs] : Out.linker_info->ci_funcs) {
+            jl_callptr_t Expected = NULL;
+            CISymbolPtr Unique{};
+
+            // If we lose the race to register a symbol for this CI, we must
+            // avoid defining a symbol in the ORC interface for this
+            // MaterializationUnit, lest we raise a UnexpectedSymbolDefinitions
+            // error.
+            if (jl_atomic_cmpswap_relaxed(&CI->invoke, &Expected,
+                                          jl_fptr_wait_for_compiled_addr)) {
+                Unique = JIT.makeUniqueCIName(CI, Funcs);
+            }
+            else {
+                DeadCIs.push_back({CI, Funcs});
+                continue;
+            }
+
             if (Funcs.invoke)
                 CISyms.insert(Funcs.invoke);
             if (Funcs.specptr)
                 CISyms.insert(Funcs.specptr);
 
-            // If we discover that another thread added this CI to the JIT
-            // first, we'll still add the original symbols to CISyms (so they
-            // will be filtered out of the MU Interface), but we won't register them in
-            // CISymbols.
-            jl_callptr_t Expected = NULL;
-            CISymbolPtr Unique{};
-            if (jl_atomic_cmpswap_relaxed(&CI->invoke, &Expected,
-                                          jl_fptr_wait_for_compiled_addr))
-                Unique = JIT.makeUniqueCIName(CI, Funcs);
             if (Unique.invoke)
                 Syms[Unique.invoke] = JITSymbolFlags::Callable | JITSymbolFlags::Exported;
             if (Unique.specptr)
                 Syms[Unique.specptr] = JITSymbolFlags::Callable | JITSymbolFlags::Exported;
+        }
+
+        auto Privatize = [&](const orc::SymbolStringPtr &S) JL_NOTSAFEPOINT {
+            Function *F;
+            if (S && (F = Out.module->getFunction(JIT.demangle(*S))))
+                F->setLinkage(Function::PrivateLinkage);
+        };
+        for (auto &[CI, Funcs] : DeadCIs) {
+            Out.linker_info->ci_funcs.erase(CI);
+            Privatize(Funcs.invoke);
+            Privatize(Funcs.specptr);
         }
 
         // Tell ORC about all the other definition in this module.  When
@@ -1922,6 +1943,15 @@ orc::SymbolStringPtr JuliaOJIT::mangle(StringRef Name)
 {
     std::string MangleName = getMangledName(Name);
     return ES.intern(MangleName);
+}
+
+StringRef JuliaOJIT::demangle(StringRef Name)
+{
+#if defined(_OS_WINDOWS_) && !defined(_CPU_X86_64_) || defined(_OS_DARWIN_)
+    if (Name.size() > 0 && Name[0] == '_')
+        return Name.drop_front();
+#endif
+    return Name;
 }
 
 void JuliaOJIT::addGlobalMapping(StringRef Name, uint64_t Addr)
