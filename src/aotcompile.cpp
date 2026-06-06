@@ -72,12 +72,15 @@ using namespace llvm;
 #define DEBUG_TYPE "julia_aotcompile"
 
 // Client for the precompile imaging jobserver (see JuliaLang/julia#58591). The
-// orchestrating precompile process creates a named semaphore whose token count
-// bounds the total number of AOT codegen threads across all parallel workers.
-// Each worker opens it by name (via the JULIA_IMAGE_JOBSERVER env var) and, at
-// the start of its imaging phase, acquires as many tokens as it can without
-// blocking. A lone worker thus expands to all available cores, while concurrent
-// workers share the fixed pool instead of each independently claiming cores/2.
+// orchestrating precompile process creates a named semaphore whose tokens form a
+// single CPU-thread budget shared across all parallel workers: the orchestrator
+// holds one baseline token per CPU-active worker, and each worker opens the
+// semaphore by name (via the JULIA_IMAGE_JOBSERVER env var) to acquire as many
+// additional tokens as it can without blocking at the start of its imaging
+// phase. Since the worker's own main thread sleeps while its imaging threads
+// run, that baseline token doubles as the imaging phase's first codegen thread.
+// A lone worker thus expands to all available cores, while concurrent workers
+// share the budget instead of each independently claiming cores/2.
 namespace {
 struct JobserverClient {
 #ifdef _OS_WINDOWS_
@@ -2288,8 +2291,10 @@ void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
             bool explicit_threads = false;
             threads = compute_image_thread_count(module_info, jobserver.active(), explicit_threads);
             if (jobserver.active() && !explicit_threads && threads > 1) {
-                // Reserve one implicit token for this worker and ration the rest
-                // from the shared pool; a lone worker expands to all cores.
+                // The orchestrator already holds this worker's baseline token,
+                // which covers the first codegen thread (the main thread is
+                // asleep in uv_thread_join meanwhile); ration the rest from the
+                // shared pool. A lone worker expands to all cores.
                 jobserver_tokens = jobserver.acquire(threads - 1);
                 threads = 1 + jobserver_tokens;
             }

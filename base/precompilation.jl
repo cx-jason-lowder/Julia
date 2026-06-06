@@ -27,6 +27,58 @@ function teardown_image_jobserver!()
     return nothing
 end
 
+# Bounds the number of concurrently CPU-active precompile workers. The wrapped
+# `Base.Semaphore` enforces the process-count cap (a memory/stability limit).
+# When the imaging jobserver is active, each worker additionally holds one
+# baseline token from the shared OS pool for the duration of its CPU-bound work,
+# so that worker baselines and the AOT codegen threads (which draw extra tokens
+# from the same pool during imaging) are balanced against a single system-thread
+# budget. A worker's main thread sleeps during the multithreaded imaging phase,
+# so its single baseline token doubles as that phase's baseline codegen thread
+# rather than being counted a second time.
+struct WorkerLimiter
+    sem::Base.Semaphore
+    jobserver::Bool
+end
+
+function _jobserver_acquire_baseline()
+    # Non-blocking trywait on the Julia side with a yielding backoff so the task
+    # scheduler keeps running while the shared pool is drained by imaging workers.
+    while ccall(:jl_image_jobserver_acquire, Cint, ()) == 0
+        Base.sleep(0.005)
+    end
+    return nothing
+end
+_jobserver_release_baseline() = ccall(:jl_image_jobserver_release, Cvoid, ())
+
+function Base.acquire(w::WorkerLimiter)
+    Base.acquire(w.sem)
+    if w.jobserver
+        try
+            _jobserver_acquire_baseline()
+        catch
+            Base.release(w.sem)
+            rethrow()
+        end
+    end
+    return nothing
+end
+
+function Base.release(w::WorkerLimiter)
+    w.jobserver && _jobserver_release_baseline()
+    Base.release(w.sem)
+    return nothing
+end
+
+function Base.acquire(f, w::WorkerLimiter)
+    Base.acquire(w)
+    try
+        return f()
+    finally
+        Base.release(w)
+    end
+end
+
 ## PrecompileJob
 
 # Per-package compilation status and associated state.
@@ -108,7 +160,7 @@ Base.@kwdef mutable struct PrecompileSession
     _from_loading::Bool
     time_start::UInt64
     print_lock::ReentrantLock
-    parallel_limiter::Base.Semaphore
+    parallel_limiter::WorkerLimiter
     num_tasks::Int
     start_loaded_modules::Set{PkgId}
     requested_pkgids::Vector{PkgId}
@@ -2601,10 +2653,24 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
 
     print_lock = io.io isa Base.LibuvStream ? io.io.lock::ReentrantLock : ReentrantLock()
 
+    # Share a single CPU-thread budget across the parallel workers: a pool of
+    # `EFFECTIVE_CPU_THREADS + 1` tokens from which each worker holds one baseline
+    # token while CPU-active and from which the AOT imaging phase draws extra
+    # codegen threads. A lone long-tail job can then expand to all cores while
+    # concurrent jobs share the budget without oversubscribing the machine.
+    # Skipped when running a single task or when the user has pinned
+    # JULIA_IMAGE_THREADS (which the workers honor as a hard override).
+    image_jobserver = if num_tasks > 1 && !haskey(ENV, "JULIA_IMAGE_THREADS")
+        setup_image_jobserver!(Sys.EFFECTIVE_CPU_THREADS + 1)
+    else
+        nothing
+    end
+
     s = PrecompileSession(;
         configs, io, logio, logcalls, fancyprint, hascolor,
         warn_loaded, ignore_loaded, internal_call, strict, _from_loading,
-        time_start, print_lock, parallel_limiter=Base.Semaphore(num_tasks), num_tasks,
+        time_start, print_lock,
+        parallel_limiter=WorkerLimiter(Base.Semaphore(num_tasks), image_jobserver !== nothing), num_tasks,
         start_loaded_modules=Set{PkgId}(keys(Base.loaded_modules)), requested_pkgids,
         direct_deps=graph.direct_deps,
         ext_to_parent=graph.ext_to_parent, parent_to_exts=graph.parent_to_exts,
@@ -2624,16 +2690,6 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         Timer(0.1; interval=0.5, spawn=true) do _
             @lock s.print_lock sample_peak_rss!(s.jobs)
         end
-    else
-        nothing
-    end
-
-    # Share a fixed pool of AOT codegen threads across the parallel workers so a
-    # lone long-tail job can use all cores without concurrent jobs oversubscribing
-    # the machine. Skipped when running a single task or when the user has pinned
-    # JULIA_IMAGE_THREADS (which the workers honor as a hard override).
-    image_jobserver = if num_tasks > 1 && !haskey(ENV, "JULIA_IMAGE_THREADS")
-        setup_image_jobserver!(Sys.EFFECTIVE_CPU_THREADS)
     else
         nothing
     end

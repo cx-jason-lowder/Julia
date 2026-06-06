@@ -2162,6 +2162,8 @@ JL_DLLEXPORT int jl_cpu_threads(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_effective_threads(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT const char *jl_image_jobserver_create(int ntokens) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_image_jobserver_destroy(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_image_jobserver_acquire(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_image_jobserver_release(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT long jl_getpagesize(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT long jl_getallocationgranularity(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT long jl_gethugepagesize(void) JL_NOTSAFEPOINT;

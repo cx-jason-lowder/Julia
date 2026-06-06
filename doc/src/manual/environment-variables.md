@@ -390,11 +390,13 @@ of the value of [`JULIA_CPU_THREADS`](@ref JULIA_CPU_THREADS) or half the
 number of logical CPU cores is used in its place.
 
 During parallel package precompilation, worker processes instead coordinate
-their image-compilation threads through a shared token pool so that the total
-number of codegen threads stays bounded by the number of available cores; a
-lone worker can then use all cores while concurrent workers share them. Setting
-`JULIA_IMAGE_THREADS` explicitly overrides this coordination and pins the given
-thread count for every worker.
+their CPU usage through a single shared token pool: each worker holds one
+baseline token while CPU-active and the image-compilation phase draws extra
+codegen threads from the same pool, so the total number of active threads stays
+bounded by the number of available cores. A lone worker can then use all cores
+while concurrent workers share them. Setting `JULIA_IMAGE_THREADS` explicitly
+overrides this coordination and pins the given codegen-thread count for every
+worker.
 
 ### [`JULIA_IMAGE_TIMINGS`](@id JULIA_IMAGE_TIMINGS)
 

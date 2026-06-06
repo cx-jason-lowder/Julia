@@ -541,6 +541,36 @@ JL_DLLEXPORT void jl_image_jobserver_destroy(void) JL_NOTSAFEPOINT
 #endif
 }
 
+// Try to take one token from the jobserver this process created, so the
+// orchestrator can hold one baseline CPU token per running worker against the
+// same pool the workers draw imaging tokens from. Non-blocking: returns 1 on
+// success, 0 otherwise (or when no jobserver is active). The yielding poll loop
+// lives on the Julia side to keep the task scheduler responsive.
+JL_DLLEXPORT int jl_image_jobserver_acquire(void) JL_NOTSAFEPOINT
+{
+#ifdef _OS_WINDOWS_
+    if (jl_image_jobserver_sem == NULL)
+        return 0;
+    return WaitForSingleObject(jl_image_jobserver_sem, 0) == WAIT_OBJECT_0;
+#else
+    if (jl_image_jobserver_sem == SEM_FAILED)
+        return 0;
+    return sem_trywait(jl_image_jobserver_sem) == 0;
+#endif
+}
+
+// Return one token previously taken with jl_image_jobserver_acquire.
+JL_DLLEXPORT void jl_image_jobserver_release(void) JL_NOTSAFEPOINT
+{
+#ifdef _OS_WINDOWS_
+    if (jl_image_jobserver_sem != NULL)
+        ReleaseSemaphore(jl_image_jobserver_sem, 1, NULL);
+#else
+    if (jl_image_jobserver_sem != SEM_FAILED)
+        sem_post(jl_image_jobserver_sem);
+#endif
+}
+
 
 // -- high resolution timers --
 // Returns time in nanosec
