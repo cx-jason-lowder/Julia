@@ -501,8 +501,16 @@ function maybe_compress_codeinfo(interp::AbstractInterpreter, mi::MethodInstance
     def = mi.def
     isa(def, Method) || return ci # don't compress toplevel code
     can_discard_trees = may_discard_trees(interp)
-    cache_the_tree = !can_discard_trees || is_inlineable(ci)
+    inlineable = is_inlineable(ci)
+    cache_the_tree = !can_discard_trees || inlineable
     cache_the_tree || return nothing
+    # In precompile-keep-ir mode, retain non-inlineable IR as raw CodeInfo (no
+    # compression) so the subsequent irgen phase's typeinf_ext short-circuit
+    # can reuse it. jl_finalize_precompile_inferred nulls these before save,
+    # so no def.roots mutation occurs and the pkgimage matches master.
+    if !inlineable && ccall(:jl_get_precompile_keep_ir, Int8, ()) != 0
+        return ci
+    end
     # TODO: do we want to augment edges here with any :invoke targets that we got from inlining (such that we didn't have a direct edge to it already)?
     may_compress(interp) && return ccall(:jl_compress_ir, String, (Any, Any), def, ci)
     return ci

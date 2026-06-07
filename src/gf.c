@@ -1054,6 +1054,23 @@ JL_DLLEXPORT void jl_set_type_infer_preserve_ir(int8_t v)
     jl_atomic_store_relaxed(&jl_type_infer_preserve_ir, v);
 }
 
+// Set by precompile workers around `Base.include` so non-inlineable inferred
+// IR is retained on `CodeInstance.inferred` (as raw `CodeInfo`) through the
+// subsequent `compile_and_emit_native` irgen pass instead of being discarded.
+// `jl_finalize_precompile_inferred` nulls those entries before staticdata save
+// so the pkgimage and `def.roots` match master.
+static _Atomic(int8_t) jl_precompile_keep_ir = 0;
+
+JL_DLLEXPORT int8_t jl_get_precompile_keep_ir(void)
+{
+    return jl_atomic_load_relaxed(&jl_precompile_keep_ir);
+}
+
+JL_DLLEXPORT void jl_set_precompile_keep_ir(int8_t v)
+{
+    jl_atomic_store_relaxed(&jl_precompile_keep_ir, v);
+}
+
 JL_DLLEXPORT void jl_set_typeinf_func(jl_value_t *f)
 {
     jl_typeinf_func = (jl_value_t*)f;

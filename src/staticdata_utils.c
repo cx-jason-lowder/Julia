@@ -125,6 +125,32 @@ JL_DLLEXPORT void jl_set_newly_inferred(jl_value_t* _newly_inferred)
     newly_inferred = (jl_array_t*) _newly_inferred;
 }
 
+// Null `CodeInstance.inferred` for any CI where it is still a raw `CodeInfo`
+// left by `jl_precompile_keep_ir`. These are the previously-discarded
+// non-inlineable methods that we kept only long enough for `jl_create_native`
+// to consume via the `typeinf_ext` short-circuit. Inlineable CIs have already
+// been compressed to `String` during inference (master path) and are skipped.
+// No `jl_compress_ir` is called here, so `def.roots` is not mutated.
+JL_DLLEXPORT void jl_finalize_precompile_inferred(void)
+{
+    jl_set_precompile_keep_ir(0);
+    if (newly_inferred == NULL)
+        return;
+    size_t n = jl_array_nrows(newly_inferred);
+    for (size_t i = 0; i < n; i++) {
+        jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(newly_inferred, i);
+        if (ci == NULL)
+            continue;
+        jl_value_t *inferred = jl_atomic_load_relaxed(&ci->inferred);
+        if (inferred == NULL || !jl_is_code_info(inferred))
+            continue;
+        jl_method_instance_t *mi = jl_get_ci_mi(ci);
+        if (!jl_is_method(mi->def.value))
+            continue; // toplevel code: leave as-is, matches master
+        jl_atomic_store_release(&ci->inferred, jl_nothing);
+    }
+}
+
 static jl_array_t *queue_external_cis(jl_array_t *list, jl_query_cache *query_cache);
 
 JL_DLLEXPORT jl_array_t* jl_compute_new_ext_cis(void)

@@ -496,7 +496,8 @@ may_optimize(::AbstractInterpreter) = true
 may_compress(::AbstractInterpreter) = true
 may_discard_trees(::AbstractInterpreter) = true
 may_discard_trees(::NativeInterpreter) =
-    ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0
+    ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0 &&
+    ccall(:jl_get_precompile_keep_ir, Int8, ()) == 0
 
 """
     method_table(interp::AbstractInterpreter)::MethodTableView
