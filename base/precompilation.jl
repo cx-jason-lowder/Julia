@@ -7,6 +7,78 @@ using Base: CoreLogging, PkgId, UUID, SHA1, StaleCacheKey, parsed_toml, project_
 const Config = Pair{Cmd, Base.CacheFlags}
 const PkgConfig = Tuple{PkgId,Config}
 
+# --- Imaging jobserver (JuliaLang/julia#58591) -------------------------------
+# Create a token pool shared with precompile worker subprocesses to bound the
+# total number of AOT codegen threads across all parallel workers. A lone worker
+# can expand to all cores, while concurrent workers share the fixed pool instead
+# of each independently claiming half the cores. Returns the jobserver name on
+# success (and exports it to workers via the environment), or `nothing`.
+function setup_image_jobserver!(ntokens::Int)
+    namep = ccall(:jl_image_jobserver_create, Ptr{UInt8}, (Cint,), ntokens)
+    namep == C_NULL && return nothing
+    name = unsafe_string(namep)
+    ENV["JULIA_IMAGE_JOBSERVER"] = name
+    return name
+end
+
+function teardown_image_jobserver!()
+    ccall(:jl_image_jobserver_destroy, Cvoid, ())
+    delete!(ENV, "JULIA_IMAGE_JOBSERVER")
+    return nothing
+end
+
+# Bounds the number of concurrently CPU-active precompile workers. The wrapped
+# `Base.Semaphore` enforces the process-count cap (a memory/stability limit).
+# When the imaging jobserver is active, each worker additionally holds one
+# baseline token from the shared OS pool for the duration of its CPU-bound work,
+# so that worker baselines and the AOT codegen threads (which draw extra tokens
+# from the same pool during imaging) are balanced against a single system-thread
+# budget. A worker's main thread sleeps during the multithreaded imaging phase,
+# so its single baseline token doubles as that phase's baseline codegen thread
+# rather than being counted a second time.
+struct WorkerLimiter
+    sem::Base.Semaphore
+    jobserver::Bool
+end
+
+function _jobserver_acquire_baseline()
+    # Non-blocking trywait on the Julia side with a yielding backoff so the task
+    # scheduler keeps running while the shared pool is drained by imaging workers.
+    while ccall(:jl_image_jobserver_acquire, Cint, ()) == 0
+        Base.sleep(0.005)
+    end
+    return nothing
+end
+_jobserver_release_baseline() = ccall(:jl_image_jobserver_release, Cvoid, ())
+
+function Base.acquire(w::WorkerLimiter)
+    Base.acquire(w.sem)
+    if w.jobserver
+        try
+            _jobserver_acquire_baseline()
+        catch
+            Base.release(w.sem)
+            rethrow()
+        end
+    end
+    return nothing
+end
+
+function Base.release(w::WorkerLimiter)
+    w.jobserver && _jobserver_release_baseline()
+    Base.release(w.sem)
+    return nothing
+end
+
+function Base.acquire(f, w::WorkerLimiter)
+    Base.acquire(w)
+    try
+        return f()
+    finally
+        Base.release(w)
+    end
+end
+
 ## PrecompileJob
 
 # Per-package compilation status and associated state.
@@ -88,7 +160,7 @@ Base.@kwdef mutable struct PrecompileSession
     _from_loading::Bool
     time_start::UInt64
     print_lock::ReentrantLock
-    parallel_limiter::Base.Semaphore
+    parallel_limiter::WorkerLimiter
     num_tasks::Int
     start_loaded_modules::Set{PkgId}
     requested_pkgids::Vector{PkgId}
@@ -2581,10 +2653,24 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
 
     print_lock = io.io isa Base.LibuvStream ? io.io.lock::ReentrantLock : ReentrantLock()
 
+    # Share a single CPU-thread budget across the parallel workers: a pool of
+    # `EFFECTIVE_CPU_THREADS + 1` tokens from which each worker holds one baseline
+    # token while CPU-active and from which the AOT imaging phase draws extra
+    # codegen threads. A lone long-tail job can then expand to all cores while
+    # concurrent jobs share the budget without oversubscribing the machine.
+    # Skipped when running a single task or when the user has pinned
+    # JULIA_IMAGE_THREADS (which the workers honor as a hard override).
+    image_jobserver = if num_tasks > 1 && !haskey(ENV, "JULIA_IMAGE_THREADS")
+        setup_image_jobserver!(Sys.EFFECTIVE_CPU_THREADS + 1)
+    else
+        nothing
+    end
+
     s = PrecompileSession(;
         configs, io, logio, logcalls, fancyprint, hascolor,
         warn_loaded, ignore_loaded, internal_call, strict, _from_loading,
-        time_start, print_lock, parallel_limiter=Base.Semaphore(num_tasks), num_tasks,
+        time_start, print_lock,
+        parallel_limiter=WorkerLimiter(Base.Semaphore(num_tasks), image_jobserver !== nothing), num_tasks,
         start_loaded_modules=Set{PkgId}(keys(Base.loaded_modules)), requested_pkgids,
         direct_deps=graph.direct_deps,
         ext_to_parent=graph.ext_to_parent, parent_to_exts=graph.parent_to_exts,
@@ -2642,6 +2728,7 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         s.interrupted_or_done = true
         notify(s.first_started)
         peak_rss_timer === nothing || close(peak_rss_timer)
+        image_jobserver === nothing || teardown_image_jobserver!()
     end
 end
 

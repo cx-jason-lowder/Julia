@@ -36,6 +36,15 @@ Compiler/Runtime improvements
     ([#41199], [#47574]).
   - Stack traces now show full method signatures with argument types for inlined
     frames, matching the display of non-inlined frames ([#53925]).
+  - Parallel package precompilation now coordinates CPU usage across worker
+    processes through a single shared token pool. Each worker holds one baseline
+    token while it is CPU-active, and the native-image codegen phase draws extra
+    tokens from the same pool; because a worker's main thread sleeps while its
+    imaging threads run, the two are balanced against one system-thread budget
+    instead of stacking. A lone long-tail job can expand to use all available
+    cores, while concurrent jobs share the pool without oversubscribing the
+    machine. Setting [`JULIA_IMAGE_THREADS`](@ref JULIA_IMAGE_THREADS) still pins
+    a fixed codegen-thread count per worker ([#61958]).
 
 Command-line option changes
 ---------------------------
