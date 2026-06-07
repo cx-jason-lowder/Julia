@@ -890,20 +890,22 @@ public:
         auto &ES = R->getExecutionSession();
         jl_task_t *ct = jl_current_task;
 
-        // TODO: Tell GCChecker that materialize can have safepoints.
-#ifndef __clang_analyzer__
-        {
-            uint8_t state = jl_gc_unsafe_enter(ct->ptls);
-            JIT.optimizeDLSyms(*Out.module); // May safepoint
-            jl_gc_unsafe_leave(ct->ptls, state);
-        }
-#endif
         std::unique_ptr<MemoryBuffer> Obj;
         uint64_t start_time = jl_hrtime();
         {
             TimeTraceScope CompileScope("JIT Compile", Out.module->getModuleIdentifier());
-            JIT.optimizeModule(*Out.module);
-            Obj = JIT.compileModule(*Out.module);
+            // Embeds the optlevel, CPU, and features into the module, so they form part of
+            // the cache key.
+            selectOptLevel(*Out.module);
+            Out.module->addModuleFlag(Module::Warning, "julia.cpu",
+                                      MDString::get(*Out.ctx, JIT.getTargetCPU()));
+            Out.module->addModuleFlag(Module::Warning, "julia.cpu.features",
+                                      MDString::get(*Out.ctx,
+                                                    JIT.getTargetFeatureString()));
+            Obj = JIT.OCache.get(*Out.module, [this](){
+                JIT.optimizeModule(*Out.module);
+                return JIT.compileModule(*Out.module);
+            });
             if (!Obj) {
                 R->failMaterialization();
                 return;
@@ -1454,11 +1456,6 @@ struct JuliaOJIT::JITPointersT {
                 GV.eraseFromParent();
             }
         }
-
-        // Windows needs some inline asm to help
-        // build unwind tables, if they have any functions to decorate
-        if (!M.functions().empty())
-            jl_decorate_module(M);
     }
     void operator()(Module &M, orc::MaterializationResponsibility &R) JL_NOTSAFEPOINT {
         return operator()(M);
@@ -2378,9 +2375,13 @@ CISymbolPtr *JuliaOJIT::linkCISymbol(jl_code_instance_t *CI)
 
 void JuliaOJIT::optimizeModule(Module &M)
 {
-    selectOptLevel(M);
     (*Optimizers)(M);
-    (*JITPointers)(M);
+    if (!OCache.isEnabled())
+        (*JITPointers)(M);
+    // Windows needs some inline asm to help
+    // build unwind tables, if they have any functions to decorate
+    if (!M.functions().empty())
+        jl_decorate_module(M);
 }
 
 std::unique_ptr<MemoryBuffer> JuliaOJIT::compileModule(Module &M)
@@ -2420,6 +2421,11 @@ void JuliaOJIT::printTimers()
 
 void JuliaOJIT::optimizeDLSyms(Module &M) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER {
     (*DLSymOpt)(M);
+}
+
+void JuliaOJIT::shutdown()
+{
+    OCache.shutdown();
 }
 
 JuliaOJIT *jl_ExecutionEngine;

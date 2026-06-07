@@ -34,6 +34,7 @@
 #include "julia_internal.h"
 #include "platform.h"
 #include "llvm-codegen-shared.h"
+#include "objcache.h"
 #include <stack>
 #include <queue>
 #include <tuple>
@@ -855,6 +856,8 @@ public:
     // but may be called from inside safe-regions due to jit compilation locks
     void optimizeDLSyms(Module &M) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER;
 
+    void shutdown() JL_NOTSAFEPOINT;
+
 protected:
     // Choose globally unique names for the functions defined by the given CI
     // and register the mapping in CISymbols.
@@ -925,6 +928,8 @@ private:
 
     std::mutex llvm_printing_mutex{};
     SmallVector<std::function<void()>, 0> PrintLLVMTimers;
+
+    ObjCache OCache{};
 
     _Atomic(size_t) jit_bytes_size{0};
     _Atomic(size_t) jitcounter{0};
